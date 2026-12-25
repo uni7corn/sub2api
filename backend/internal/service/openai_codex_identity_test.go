@@ -18,6 +18,18 @@ func requireOpenAICodexProbeHeaders(t *testing.T, h http.Header) {
 	require.NotEmpty(t, h.Get("X-Codex-Window-ID"))
 }
 
+// requireNoOpenAICodexProbeHeaders asserts a plain API Key request carries no
+// synthetic Codex identity (#9506): official API Keys backed by ChatGPT
+// subscription API-credit promos are rejected as Codex usage otherwise.
+func requireNoOpenAICodexProbeHeaders(t *testing.T, h http.Header) {
+	t.Helper()
+	require.Empty(t, h.Get("X-Codex-Window-ID"))
+	require.Empty(t, h.Get("Originator"))
+	require.Empty(t, h.Get("Version"))
+	require.Empty(t, h.Get("OpenAI-Beta"))
+	require.NotEqual(t, codexCLIUserAgent, h.Get("User-Agent"))
+}
+
 // 强制统一出口：无论客户端自报什么身份，OAuth 出站的 User-Agent / originator / version
 // 一律是网关规范身份。上游在容量紧张时按客户端身份分优先级降载，统一出口确保没有请求
 // 带着第三方或陈旧身份出站。
@@ -174,8 +186,8 @@ func TestEnforceCodexIdentityHeadersWithAccountOverrideUA(t *testing.T) {
 
 		enforceCodexIdentityHeadersWithUA(h, "codex-tui/0.125.0 (Mac OS X 14.0; arm64) iTerm")
 
-		require.Equal(t, "codex-tui", h.Get("originator"))
-		require.Equal(t, "codex-tui/0.200.1 (Mac OS X 14.0; arm64) iTerm", h.Get("user-agent"))
+		require.Equal(t, openai.CodexCLIOriginator, h.Get("originator"))
+		require.Equal(t, "codex_cli_rs/0.200.1 (Mac OS X 14.0; arm64) iTerm", h.Get("user-agent"))
 		require.Equal(t, "0.200.1", h.Get("version"))
 	})
 }
@@ -321,4 +333,28 @@ func TestBuildCodexCLIUserAgent(t *testing.T) {
 	// 非法版本号必须回退到内置 UA，不能拼出畸形身份。
 	require.Equal(t, codexCLIUserAgent, buildCodexCLIUserAgent("bogus version"))
 	require.Equal(t, codexCLIUserAgent, buildCodexCLIUserAgent(""))
+}
+
+func TestCodexCanonicalUserAgentFollowsResolver(t *testing.T) {
+	SetCodexCanonicalUserAgentResolver(func() string {
+		return "codex_cli_rs/0.200.1" + codexCLIUserAgentSuffix
+	})
+	t.Cleanup(func() { SetCodexCanonicalUserAgentResolver(nil) })
+
+	require.Equal(t, "codex_cli_rs/0.200.1"+codexCLIUserAgentSuffix, CodexCanonicalUserAgent())
+	require.Equal(t, "0.200.1", CodexCanonicalClientVersion())
+
+	h := make(http.Header)
+	ApplyCodexCanonicalAuthIdentity(h)
+	require.Equal(t, "codex_cli_rs", h.Get("originator"))
+	require.Equal(t, "codex_cli_rs/0.200.1"+codexCLIUserAgentSuffix, h.Get("user-agent"))
+	// 凭据面不发 version 头（真实客户端在 auth.openai.com 只带 originator + UA）。
+	require.Empty(t, h.Get("version"))
+}
+
+func TestCodexCanonicalUserAgentFallsBackWithoutResolver(t *testing.T) {
+	SetCodexCanonicalUserAgentResolver(nil)
+
+	require.Equal(t, codexCLIUserAgent, CodexCanonicalUserAgent())
+	require.Equal(t, codexCLIVersion, CodexCanonicalClientVersion())
 }
